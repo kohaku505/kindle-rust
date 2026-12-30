@@ -1,0 +1,11 @@
+/target/
+/rust/*/target/
+**/target/
+*.bak
+*.orig
+*.pre-*
+__pycache__/
+*.pyc
+*.swp
+.DS_Store
+Thumbs.db
