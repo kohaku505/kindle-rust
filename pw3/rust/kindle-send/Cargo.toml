@@ -1,0 +1,13 @@
+[package]
+name = "kindle-send"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny LAN upload server for a jailbroken Kindle; std-only, writes only under --dir"
+license = "GPL-3.0-only"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
