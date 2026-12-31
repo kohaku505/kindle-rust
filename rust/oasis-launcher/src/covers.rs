@@ -3,6 +3,7 @@
 //! Three responsibilities, kept out of the UI monolith:
 //! 1. decoders: EPUB/ZIP cover lookup and lightweight PalmDB/MOBI/AZW/AZW3 record reads;
 //! 2. bounded disk cache: 420x340 RGBA thumbnails in KRC1 files, keyed by path+size+mtime;
+//!    books proven to have no usable cover get a versioned KRN2 marker under the same key;
 //! 3. bounded RAM cache: LRU of decoded Slint images with demand-driven wake polling.
 //!
 //! Only the cover worker thread reads archives or disk. The UI thread merely
@@ -177,6 +178,29 @@ pub struct DecodedCover {
     rgba: Vec<u8>,
 }
 
+fn manifest_href_for_id(items: &[&str], id: &str) -> Option<String> {
+    items.iter().find_map(|tag| {
+        (xml_attr(tag, "id").as_deref() == Some(id))
+            .then(|| xml_attr(tag, "href"))
+            .flatten()
+    })
+}
+
+/// Extract the first image reference from a cover XHTML/SVG document.
+fn first_image_href(doc: &str) -> Option<String> {
+    for tag in find_tags(doc, "img").into_iter().chain(find_tags(doc, "image")) {
+        for attr in ["src", "xlink:href", "href"] {
+            if let Some(value) = xml_attr(tag, attr) {
+                let value = value.trim();
+                if !value.is_empty() && !value.starts_with("data:") {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn decode_epub_cover(path: &str) -> Option<DecodedCover> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > 256 * 1024 * 1024 {
@@ -234,8 +258,63 @@ fn decode_epub_cover(path: &str) -> Option<DecodedCover> {
             }
         }
     }
+    // EPUB2 guide cover (may point at an image or an XHTML cover page).
+    if href.is_none() {
+        for tag in find_tags(&opf, "reference") {
+            if xml_attr(tag, "type").map(|t| t.eq_ignore_ascii_case("cover")).unwrap_or(false) {
+                href = xml_attr(tag, "href");
+                if href.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    // Some converted EPUBs mark the cover only through an image item's id/href.
+    if href.is_none() {
+        for tag in &items {
+            let Some(media) = xml_attr(tag, "media-type") else { continue };
+            if !media.to_ascii_lowercase().starts_with("image/") {
+                continue;
+            }
+            let id = xml_attr(tag, "id").unwrap_or_default().to_ascii_lowercase();
+            let h = xml_attr(tag, "href").unwrap_or_default();
+            if id.contains("cover") || h.to_ascii_lowercase().contains("cover") {
+                href = Some(h);
+                break;
+            }
+        }
+    }
+    // Duokan/Calibre conversions often ship a dedicated cover XHTML as the
+    // first spine item (<title>Cover</title>, <img src="...">) with no OPF
+    // cover metadata. Only used when no declared cover exists.
+    if href.is_none() {
+        for tag in find_tags(&opf, "itemref") {
+            if let Some(idref) = xml_attr(tag, "idref") {
+                if let Some(h) = manifest_href_for_id(&items, &idref) {
+                    href = Some(h);
+                    break;
+                }
+            }
+        }
+    }
     let href = href?;
-    let image_path = join_epub_path(&opf_path, &href);
+    let mut image_path = join_epub_path(&opf_path, &href);
+    // If the selected href is an XHTML/SVG page, follow its first image.
+    let mut document_image: Option<String> = None;
+    if let Some(entry) = entries.iter().find(|e| e.name == image_path) {
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".svg") {
+            if let Some(doc_bytes) = zip_read_entry(&z, entry) {
+                let doc = String::from_utf8_lossy(&doc_bytes);
+                if let Some(src) = first_image_href(&doc) {
+                    document_image = Some(join_epub_path(&entry.name, &src));
+                }
+            }
+        }
+    }
+    if let Some(p) = document_image {
+        image_path = p;
+    }
     let image_entry = entries.iter().find(|e| e.name == image_path)?;
     let image_bytes = zip_read_entry(&z, image_entry)?;
     let decoded = image::load_from_memory(&image_bytes).ok()?;
@@ -304,12 +383,15 @@ fn decode_palmdb_cover(path: &str) -> Option<DecodedCover> {
     let mut offsets: Vec<u64> = Vec::with_capacity(record_count + 1);
     for i in 0..record_count {
         let off = read_be_u32(&table, i * 8)? as u64;
-        if off < 78 || off >= file_len {
+        // Some converter-generated books contain zero-length records (two
+        // consecutive offsets point at the same byte). They carry no data but
+        // are otherwise legal, so only a backwards offset invalidates the table.
+        if off < 78 || off > file_len {
             return None;
         }
         offsets.push(off);
     }
-    if offsets.windows(2).any(|w| w[1] <= w[0]) {
+    if offsets.windows(2).any(|w| w[1] < w[0]) {
         return None;
     }
     offsets.push(file_len);
@@ -425,8 +507,12 @@ pub fn decode_cover_rgba(path: &str) -> Option<DecodedCover> {
 }
 
 /// Worker-thread policy: RAM lookup is done by the UI; here disk cache comes
-/// first, then format decoding, and only a successful decode is persisted.
+/// first, then format decoding. Successful covers are persisted as KRC1 and
+/// books with no usable cover get a KRN1 negative marker.
 pub fn load_cover(path: &str) -> (Option<DecodedCover>, &'static str) {
+    if read_disk_negative(path) {
+        return (None, "disk-negative");
+    }
     if let Some(cover) = read_disk_cover(path) {
         return (Some(cover), "disk");
     }
@@ -435,7 +521,10 @@ pub fn load_cover(path: &str) -> (Option<DecodedCover>, &'static str) {
             write_disk_cover(path, &cover);
             (Some(cover), "decode")
         }
-        None => (None, "none"),
+        None => {
+            write_disk_negative(path);
+            (None, "none")
+        }
     }
 }
 
@@ -493,6 +582,29 @@ pub fn write_disk_cover(path: &str, cover: &DecodedCover) {
     bytes.extend_from_slice(&cover.height.to_le_bytes());
     bytes.extend_from_slice(&cover.rgba);
     if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &target);
+    }
+}
+
+/// Negative-cache marker version. Bump it whenever the cover decoders change,
+/// so books previously proven cover-less are retried by the new decoder.
+const NEGATIVE_MAGIC: &[u8] = b"KRN2";
+
+fn read_disk_negative(path: &str) -> bool {
+    let target = cover_cache_file(path);
+    // Avoid reading a whole KRC1 thumbnail just to find out it is not a marker.
+    match fs::metadata(&target) {
+        Ok(meta) if meta.len() == NEGATIVE_MAGIC.len() as u64 => {}
+        _ => return false,
+    }
+    fs::read(&target).map(|bytes| bytes == NEGATIVE_MAGIC).unwrap_or(false)
+}
+
+fn write_disk_negative(path: &str) {
+    let _ = fs::create_dir_all(COVER_CACHE_DIR);
+    let target = cover_cache_file(path);
+    let tmp = format!("{target}.tmp.{}", std::process::id());
+    if fs::write(&tmp, NEGATIVE_MAGIC).is_ok() {
         let _ = fs::rename(&tmp, &target);
     }
 }
