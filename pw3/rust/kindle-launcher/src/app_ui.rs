@@ -268,7 +268,7 @@ slint::slint! {
         property <bool> long_fired: false;
         horizontal-stretch: 1;
         vertical-stretch: 0;
-        height: root.compact ? 80px : 112px;
+        height: root.compact ? 80px : 122px;
         border-width: 0px;
         background: root.holding
             ? (root.dark ? #707070 : #b4b4b4)
@@ -287,8 +287,8 @@ slint::slint! {
             spacing: 18px;
             // Small cover thumbnail on the left (KPW3: list rows show cover art).
             Rectangle {
-                width: root.compact ? 52px : 68px;
-                height: root.compact ? 60px : 88px;
+                width: root.compact ? 52px : 72px;
+                height: root.compact ? 60px : 96px;
                 border-width: 2px;
                 border-radius: 4px;
                 border-color: root.dark ? #888888 : #666666;
@@ -302,7 +302,7 @@ slint::slint! {
                 }
                 if !root.info.has_cover : Text {
                     text: root.info.cover;
-                    font-size: root.compact ? 22px : 30px;
+                    font-size: root.compact ? 22px : 32px;
                     font-weight: 700;
                     color: root.dark ? #ffffff : #000000;
                     horizontal-alignment: center;
@@ -310,19 +310,19 @@ slint::slint! {
                 }
             }
             VerticalLayout {
-                spacing: 6px;
+                spacing: root.compact ? 6px : 8px;
                 alignment: center;
                 horizontal-stretch: 1;
                 Text {
                     text: root.info.title;
-                    font-size: root.compact ? 27px : 31px;
+                    font-size: root.compact ? 27px : 33px;
                     font-weight: 700;
                     color: root.dark ? #ffffff : #000000;
                     horizontal-alignment: left;
                 }
                 Text {
                     text: root.info.meta;
-                    font-size: root.compact ? 19px : 22px;
+                    font-size: root.compact ? 19px : 23px;
                     color: root.dark ? #cccccc : #333333;
                     horizontal-alignment: left;
                 }
