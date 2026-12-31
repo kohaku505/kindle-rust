@@ -19,7 +19,7 @@ fi
 printf '' > "$LOG"
 cd "$APP" || exit 1
 # --detach double-forks and calls setsid inside the Rust binary.
-"$BIN" --detach --pid-file "$PIDFILE" --allow-wlan-inbound --bind 0.0.0.0:8765 --dir /mnt/us/documents/inbox --no-token --idle-secs 300 --max-mb 32 >> "$LOG" 2>&1 < /dev/null
+"$BIN" --detach --pid-file "$PIDFILE" --allow-wlan-inbound --bind 0.0.0.0:8765 --dir /mnt/us/documents/inbox --no-token --idle-secs 300 --max-mb 100 >> "$LOG" 2>&1 < /dev/null
 RC=$?
 sleep 2
 NEWPID=$(cat "$PIDFILE" 2>/dev/null)
@@ -44,7 +44,7 @@ fi
   printf 'url=http://%s:8765/\n' "$IP"
   printf 'token_required=no\n'
   printf 'upload_dir=/mnt/us/documents/inbox\n'
-  printf 'idle_secs=300 max_mb=32\n'
+  printf 'idle_secs=300 max_mb=100\n'
   printf 'stop=kindle-send-stop\n'
 } > "$APP/status.txt"
 {
