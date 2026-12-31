@@ -5,7 +5,6 @@ BIN=$APP/bin/kindle-send
 LOG=$APP/log/kindle-send.log
 DIAG=$APP/log/start-diag.txt
 PIDFILE=$APP/kindle-send.pid
-TOKENFILE=$APP/config/token.txt
 mkdir -p "$APP/log" "$APP/data" /mnt/us/documents/inbox
 if [ -f "$PIDFILE" ]; then
   OLD=$(cat "$PIDFILE" 2>/dev/null)
@@ -14,18 +13,13 @@ if [ -f "$PIDFILE" ]; then
     sleep 1
   fi
 fi
-TOKEN=$(cat "$TOKENFILE" 2>/dev/null)
-if [ -z "$TOKEN" ]; then
-  printf 'missing token file\n' > "$APP/status.txt"
-  exit 1
-fi
 if [ ! -x "$BIN" ]; then
   chmod +x "$BIN" 2>/dev/null
 fi
 printf '' > "$LOG"
 cd "$APP" || exit 1
 # --detach double-forks and calls setsid inside the Rust binary.
-"$BIN" --detach --pid-file "$PIDFILE" --allow-wlan-inbound --bind 0.0.0.0:8765 --dir /mnt/us/documents/inbox --token "$TOKEN" --idle-secs 300 --max-mb 32 >> "$LOG" 2>&1 < /dev/null
+"$BIN" --detach --pid-file "$PIDFILE" --allow-wlan-inbound --bind 0.0.0.0:8765 --dir /mnt/us/documents/inbox --no-token --idle-secs 300 --max-mb 32 >> "$LOG" 2>&1 < /dev/null
 RC=$?
 sleep 2
 NEWPID=$(cat "$PIDFILE" 2>/dev/null)
@@ -48,7 +42,7 @@ fi
   printf 'alive_after_2s=%s\n' "$ALIVE"
   printf 'local_http=%s\n' "$HTTP"
   printf 'url=http://%s:8765/\n' "$IP"
-  printf 'token=%s\n' "$TOKEN"
+  printf 'token_required=no\n'
   printf 'upload_dir=/mnt/us/documents/inbox\n'
   printf 'idle_secs=300 max_mb=32\n'
   printf 'stop=kindle-send-stop\n'

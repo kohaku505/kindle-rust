@@ -24,6 +24,7 @@ struct Config {
     detach: bool,
     pid_file: Option<PathBuf>,
     allow_wlan_inbound: bool,
+    no_token: bool,
 }
 
 struct FilePart<'a> {
@@ -33,7 +34,7 @@ struct FilePart<'a> {
 
 fn usage() -> ! {
     eprintln!(
-        "kindle-send {}\n\nUsage:\n  kindle-send [--bind 0.0.0.0:8765] [--dir DIR] [--token TOKEN]\n              [--idle-secs 300] [--max-mb 32]\n              [--detach --pid-file PATH] [--allow-wlan-inbound]\n\nWrites uploaded ebook files only under --dir. Stops after --idle-secs of inactivity.\nIf --token is omitted, a random one is generated and printed at startup.\n--detach double-forks and starts a new session (Linux/Kindle only).\n--allow-wlan-inbound adds one temporary iptables rule for the bound TCP port on wlan0\nand removes it on clean exit (Linux/Kindle only; runtime state, lost on reboot).\n",
+        "kindle-send {}\n\nUsage:\n  kindle-send [--bind 0.0.0.0:8765] [--dir DIR] [--token TOKEN | --no-token]\n              [--idle-secs 300] [--max-mb 32]\n              [--detach --pid-file PATH] [--allow-wlan-inbound]\n\nWrites uploaded ebook files only under --dir. Stops after --idle-secs of inactivity.\nIf --token is omitted, a random one is generated and printed at startup.\n--no-token disables the upload password and hides the token field on the web page.\n--detach double-forks and starts a new session (Linux/Kindle only).\n--allow-wlan-inbound adds one temporary iptables rule for the bound TCP port on wlan0\nand removes it on clean exit (Linux/Kindle only; runtime state, lost on reboot).\n",
         env!("CARGO_PKG_VERSION")
     );
     process::exit(2);
@@ -83,6 +84,7 @@ fn parse_args() -> Config {
         detach: false,
         pid_file: None,
         allow_wlan_inbound: false,
+        no_token: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -96,6 +98,7 @@ fn parse_args() -> Config {
             "--bind" => cfg.bind = take("--bind"),
             "--dir" => cfg.dir = PathBuf::from(take("--dir")),
             "--token" => cfg.token = take("--token"),
+            "--no-token" => cfg.no_token = true,
             "--detach" => cfg.detach = true,
             "--pid-file" => cfg.pid_file = Some(PathBuf::from(take("--pid-file"))),
             "--allow-wlan-inbound" => cfg.allow_wlan_inbound = true,
@@ -112,10 +115,12 @@ fn parse_args() -> Config {
             }
         }
     }
-    if cfg.token.is_empty() {
+    if cfg.no_token {
+        cfg.token.clear();
+    } else if cfg.token.is_empty() {
         cfg.token = generate_token();
     }
-    if cfg.token.len() < 8 || cfg.token.len() > 128 {
+    if !cfg.token.is_empty() && (cfg.token.len() < 8 || cfg.token.len() > 128) {
         eprintln!("--token must be 8..=128 characters");
         process::exit(2);
     }
@@ -165,7 +170,11 @@ fn main() {
     }
     println!("kindle-send {} ready", env!("CARGO_PKG_VERSION"));
     println!("url: http://{}/", cfg.bind);
-    println!("token: {}", cfg.token);
+    if cfg.token.is_empty() {
+        println!("token: disabled (--no-token)");
+    } else {
+        println!("token: {}", cfg.token);
+    }
     println!("upload_dir: {}", cfg.dir.display());
     println!("max_mb: {} idle_secs: {}", cfg.max_mb, cfg.idle_secs);
     println!("pid: {}", process::id());
@@ -355,12 +364,18 @@ fn respond_text(stream: &mut TcpStream, code: u16, text: &str) {
     respond(stream, code, "text/plain; charset=utf-8", text.as_bytes());
 }
 
-fn page_html() -> String {
+fn page_html(require_token: bool) -> String {
     let accept = ALLOWED_EXT
         .iter()
         .map(|e| format!(".{e}"))
         .collect::<Vec<_>>()
         .join(",");
+    let token_field = if require_token {
+        r#"<label for="token">口令（Kindle 启动日志里的 token）</label>
+<input id="token" name="token" type="password" autocomplete="off" required>"#
+    } else {
+        ""
+    };
     format!(
         r#"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -375,8 +390,7 @@ small{{color:#555}} code{{background:#eee;padding:.1rem .25rem}}
 <h1>Kindle Send</h1>
 <p>把电子书传到 Kindle 的 <code>documents/inbox</code>。</p>
 <form method="post" action="/upload" enctype="multipart/form-data">
-<label for="token">口令（Kindle 启动日志里的 token）</label>
-<input id="token" name="token" type="password" autocomplete="off" required>
+{token_field}
 <label for="file">电子书文件</label>
 <input id="file" name="file" type="file" accept="{accept}" multiple required>
 <button type="submit">上传到 Kindle</button>
@@ -474,7 +488,7 @@ fn handle_connection(mut stream: TcpStream, cfg: &Config) {
     match method {
         "GET" | "HEAD" => match path {
             "/" | "/index.html" => {
-                let html = page_html();
+                let html = page_html(!cfg.token.is_empty());
                 if method == "HEAD" {
                     respond(&mut stream, 200, "text/html; charset=utf-8", b"");
                 } else {
@@ -631,7 +645,7 @@ fn handle_upload(
         cursor = data_end + 2 + delim.len();
     }
 
-    if token != cfg.token {
+    if !cfg.token.is_empty() && token != cfg.token {
         println!("upload rejected: bad or missing token");
         respond_text(stream, 403, "口令不正确\n");
         return;
