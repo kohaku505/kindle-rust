@@ -1,12 +1,9 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 const SERVICE: &str = "com.lab126.wifid";
+const CMD_SERVICE: &str = "com.lab126.cmd";
 static WIFI_STATUS_DIAG_LOGGED: AtomicBool = AtomicBool::new(false);
 static WIFI_SCAN_DIAG_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -98,9 +95,9 @@ pub struct WifiSnapshot {
     pub total: usize,
 }
 
-fn run_lipc_get(prop: &str) -> Option<String> {
+fn run_lipc_get_from(service: &str, prop: &str) -> Option<String> {
     let out = Command::new("/usr/bin/lipc-get-prop")
-        .args([SERVICE, prop])
+        .args([service, prop])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -110,6 +107,10 @@ fn run_lipc_get(prop: &str) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+fn run_lipc_get(prop: &str) -> Option<String> {
+    run_lipc_get_from(SERVICE, prop)
 }
 
 fn run_lipc_set(prop: &str, value: &str) -> bool {
@@ -357,9 +358,20 @@ fn parse_number(raw: &str) -> f32 {
 }
 
 pub fn read_status() -> WifiStatus {
-    let enabled = run_lipc_get("enable")
+    // `com.lab126.cmd wirelessEnable` is the stock persistent user radio
+    // switch (the same one airplane mode uses). wifid's own `enable` is only a
+    // transient command and stock background requests can flip it back on.
+    let enabled = run_lipc_get_from(CMD_SERVICE, "wirelessEnable")
         .map(|v| matches!(v.trim(), "1" | "true" | "on"))
         .unwrap_or(false);
+    if !enabled {
+        // With the radio disabled, wifid's connection properties are gone or
+        // idle; do not block the UI on them.
+        if !WIFI_STATUS_DIAG_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("kindle-launcher: wifi diag cmd wirelessEnable=0 state=disabled");
+        }
+        return WifiStatus { enabled: false, state: "NA".to_string(), ..Default::default() };
+    }
     let state = run_lipc_get("cmState").unwrap_or_default();
     let scan_state = run_lipc_get("scanState").unwrap_or_default();
     let mut status = WifiStatus {
@@ -551,313 +563,26 @@ pub fn read_snapshot() -> WifiSnapshot {
 }
 
 pub fn set_enabled(on: bool) -> bool {
-    // `enable` is registered in wifid's integer-property table. Name the
-    // type explicitly instead of relying on lipc-set-prop's probe order.
-    Command::new("/usr/bin/lipc-set-prop")
-        .args(["-i", "--", SERVICE, "enable", if on { "1" } else { "0" }])
+    // Amazon's airplane mode / wireless master switch. cmd persists this to
+    // /var/local/system/wireless_enable and tells every network interface and
+    // the stock background connection managers to stand down, so turning it
+    // off does not get undone by wifid spectator wakeups.
+    let ok = Command::new("/usr/bin/lipc-set-prop")
+        .args(["-i", "--", CMD_SERVICE, "wirelessEnable", if on { "1" } else { "0" }])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn probe_sample(start: Instant, tag: &str) {
-    let enable = run_lipc_get("enable");
-    let state = run_lipc_get("cmState");
-    let scan = run_lipc_get("scanState");
-    eprintln!(
-        "kindle-launcher: wifi-probe t_ms={} sample={tag} enable={enable:?} state={state:?} scan_state={scan:?}",
-        start.elapsed().as_millis()
-    );
-}
-
-fn probe_log_excerpt(path: &str, label: &str, needles: &[&str]) {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) => {
-            eprintln!("kindle-launcher: wifi-probe {label} unavailable: {e}");
-            return;
-        }
-    };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(524288);
-    eprintln!("kindle-launcher: wifi-probe {label} bytes={len} reading_tail={}", len - start);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return;
-    }
-    let mut raw = Vec::new();
-    if file.take(524288).read_to_end(&mut raw).is_err() {
-        return;
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let mut matched = Vec::new();
-    for line in text.lines() {
-        let clean: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
-        let lower = clean.to_ascii_lowercase();
-        if clean.trim().is_empty() || lower.contains("passphrase") || lower.contains("password") || lower.contains(" psk=") {
-            continue;
-        }
-        if needles.iter().any(|n| lower.contains(n)) {
-            matched.push(clean);
-        }
-    }
-    for line in matched.iter().rev().take(55).rev() {
-        eprintln!("kindle-launcher: wifi-probe {label}: {line}");
-    }
-    if matched.is_empty() {
-        eprintln!("kindle-launcher: wifi-probe {label}: no matching lines");
-    }
-}
-
-fn probe_powerd() {
-    let state = Command::new("/usr/bin/lipc-get-prop")
-        .args(["com.lab126.powerd", "state"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let mut rfkill = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/rfkill") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let read = |key: &str| std::fs::read_to_string(entry.path().join(key)).unwrap_or_default().trim().to_string();
-            rfkill.push(format!("{name}:name={} type={} state={} soft={} hard={}", read("name"), read("type"), read("state"), read("soft"), read("hard")));
-        }
-    }
-    let wlan_state = std::fs::read_to_string("/sys/class/net/wlan0/operstate").unwrap_or_default().trim().to_string();
-    eprintln!("kindle-launcher: wifi-probe env powerd_state={state:?} wlan0_operstate={wlan_state:?} rfkill={rfkill:?}");
-}
-
-fn probe_save_logs(stage: &str) {
-    let reports = "/mnt/us/kindle-rust/reports";
-    for (src, name) in [("/var/log/messages", "messages"), ("/tmp/wifid.err", "wifid-err")] {
-        let dst = format!("{reports}/wifi-probe-{name}-{stage}.log");
-        match std::fs::copy(src, &dst) {
-            Ok(bytes) => eprintln!("kindle-launcher: wifi-probe saved {dst} bytes={bytes}"),
-            Err(e) => eprintln!("kindle-launcher: wifi-probe save {src} failed: {e}"),
-        }
-    }
-}
-
-fn wifid_pids() -> Vec<i32> {
-    let mut pids = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-            if std::fs::read_to_string(entry.path().join("comm")).map(|s| s.trim() == "wifid").unwrap_or(false) {
-                pids.push(pid);
-            }
-        }
-    }
-    pids
-}
-
-fn proc_state(pid: i32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().next().unwrap_or("?").to_string()))
-        .unwrap_or_else(|| "gone".to_string())
-}
-
-fn check_wlan_state() -> String {
-    let present = std::path::Path::new("/sys/class/net/wlan0").exists();
-    let oper = std::fs::read_to_string("/sys/class/net/wlan0/operstate").unwrap_or_default().trim().to_string();
-    format!("wlan0_present={present} operstate={oper:?}")
-}
-
-struct WifiPauseState {
-    generation: u64,
-    frozen_pids: Vec<i32>,
-}
-
-fn pause_state() -> &'static Mutex<WifiPauseState> {
-    static STATE: OnceLock<Mutex<WifiPauseState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(WifiPauseState { generation: 0, frozen_pids: Vec::new() }))
-}
-
-/// Cancel any pending freeze, resume a previously paused daemon, and return a
-/// fresh generation token for a new user toggle. The mutex serializes this
-/// against the worker that may be about to SIGSTOP wifid.
-pub fn invalidate_and_thaw() -> u64 {
-    let mut state = pause_state().lock().unwrap_or_else(|e| e.into_inner());
-    state.generation = state.generation.wrapping_add(1);
-    let pids = std::mem::take(&mut state.frozen_pids);
-    for pid in &pids {
-        let rc = unsafe { libc::kill(*pid, libc::SIGCONT) };
-        eprintln!("kindle-launcher: wifi wifid thaw pid={pid} rc={rc}");
-    }
-    state.generation
-}
-
-fn freeze_if_current(generation: u64) -> bool {
-    let mut state = pause_state().lock().unwrap_or_else(|e| e.into_inner());
-    if state.generation != generation {
-        return false;
-    }
-    let mut stopped = Vec::new();
-    for pid in wifid_pids() {
-        let rc = unsafe { libc::kill(pid, libc::SIGSTOP) };
-        if rc == 0 {
-            stopped.push(pid);
-        } else {
-            eprintln!(
-                "kindle-launcher: wifi wifid pause pid={pid} rc={rc} errno={}",
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            );
-        }
-    }
-    if stopped.is_empty() {
-        return false;
-    }
-    state.frozen_pids = stopped.clone();
-    drop(state);
-    eprintln!("kindle-launcher: wifi off held; wifid paused pids={stopped:?}");
-    // A child using the same executable watches our PID. Even if the launcher
-    // aborts or is killed while the user requested WiFi off, wifid is resumed
-    // once the parent disappears, so stock networking is never left frozen.
-    if let Ok(exe) = std::env::current_exe() {
-        let mut child = Command::new(exe);
-        child.arg("--thaw-wifid-watchdog").arg(std::process::id().to_string());
-        for pid in &stopped {
-            child.arg(pid.to_string());
-        }
-        let _ = child
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    true
-}
-
-/// Worker invoked after the user turns the switch off. wifid accepts `enable=0`
-/// asynchronously; freeze it only after the raw readback is actually zero and
-/// remains zero through a short settle window. No getters are issued while it
-/// is paused. A later enable or exit cancels via the generation token + CONT.
-pub fn wait_off_then_freeze(generation: u64) {
-    let started = Instant::now();
-    let mut stable_since: Option<Instant> = None;
-    loop {
-        if pause_state().lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
-            return;
-        }
-        let enabled = run_lipc_get("enable");
-        if enabled.as_deref() == Some("0") {
-            let since = *stable_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_millis(350) {
-                if freeze_if_current(generation) {
-                    eprintln!(
-                        "kindle-launcher: wifi off confirmed in {} ms; daemon paused",
-                        started.elapsed().as_millis()
-                    );
-                } else {
-                    eprintln!("kindle-launcher: wifi off freeze skipped (cancel, no pid, or signal denied)");
-                }
-                return;
-            }
-        } else {
-            stable_since = None;
-        }
-        if started.elapsed() >= Duration::from_secs(5) {
-            eprintln!("kindle-launcher: wifi off was not confirmed by wifid within 5s; freeze aborted");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-}
-
-/// Safe fallback process: wait until the launcher which froze wifid exits,
-/// then SIGCONT the recorded daemon PIDs. It never writes any WiFi property.
-pub fn run_thaw_watchdog(args: &[String]) {
-    let Some(parent) = args.first() else { return };
-    if parent.parse::<u32>().is_err() {
-        return;
-    }
-    let parent_proc = format!("/proc/{parent}");
-    while Path::new(&parent_proc).exists() {
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    for raw in args.iter().skip(1) {
-        if let Ok(pid) = raw.parse::<i32>() {
-            let _ = unsafe { libc::kill(pid, libc::SIGCONT) };
-        }
-    }
-}
-
-/// One-shot field diagnostic invoked only when the launcher sees the explicit
-/// `wifi-probe-once` marker under the user partition. Phase A observes a
-/// single disable with no UI activity. Phase B checks whether pausing wifid
-/// after it has powered the radio down prevents the stock wakeup/reconnect
-/// path, then resumes it and restores networking. State is restored at end.
-pub fn run_disable_probe() {
-    let started = Instant::now();
-    let initial = run_lipc_get("enable");
-    let was_on = matches!(initial.as_deref(), Some("1"));
-    eprintln!("kindle-launcher: wifi-probe begin initial_enable={initial:?} restore_after={was_on}");
-    let self_status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    eprintln!(
-        "kindle-launcher: wifi-probe uid={:?}",
-        self_status.lines().filter(|l| l.starts_with("Uid:") || l.starts_with("Gid:")).collect::<Vec<_>>()
-    );
-    probe_powerd();
-    probe_save_logs("before");
-    // Let boot-time autoconnect/probe work settle before the isolated attempt.
-    std::thread::sleep(Duration::from_secs(4));
-    probe_sample(started, "before");
-    let ok = set_enabled(false);
-    eprintln!("kindle-launcher: wifi-probe phase=A direct enable=0 via -i returned={ok}");
-    let mut saw_off = false;
-    for i in 0..25 {
-        std::thread::sleep(Duration::from_millis(100));
-        let enable = run_lipc_get("enable");
+        .unwrap_or(false);
+    if ok {
         eprintln!(
-            "kindle-launcher: wifi-probe phase=A t_ms={} poll={} enable={enable:?} {}",
-            started.elapsed().as_millis(), i + 1, check_wlan_state()
+            "kindle-launcher: wifi cmd wirelessEnable set={} readback={:?}",
+            if on { "1" } else { "0" },
+            run_lipc_get_from(CMD_SERVICE, "wirelessEnable")
         );
-        if enable.as_deref() == Some("0") {
-            saw_off = true;
-            break;
-        }
     }
-    eprintln!("kindle-launcher: wifi-probe phase=A saw_off={saw_off}");
-    if saw_off {
-        // Phase B: freeze wifid while the radio is confirmed off, so its own
-        // spectator wakeup / framework reconnect timers cannot run.
-        let pids = wifid_pids();
-        eprintln!("kindle-launcher: wifi-probe phase=B pids={pids:?}");
-        let mut stopped = Vec::new();
-        for pid in pids {
-            let rc = unsafe { libc::kill(pid, libc::SIGSTOP) };
-            eprintln!("kindle-launcher: wifi-probe phase=B SIGSTOP pid={pid} rc={rc} errno={}", std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-            if rc == 0 { stopped.push(pid); }
-        }
-        std::thread::sleep(Duration::from_millis(150));
-        for pid in &stopped {
-            eprintln!("kindle-launcher: wifi-probe phase=B stopped pid={pid} proc_state={} {}", proc_state(*pid), check_wlan_state());
-        }
-        for i in 0..12 {
-            std::thread::sleep(Duration::from_secs(1));
-            let states: Vec<String> = stopped.iter().map(|pid| format!("{pid}:{}", proc_state(*pid))).collect();
-            eprintln!("kindle-launcher: wifi-probe phase=B held t_s={} states={states:?} {}", i + 1, check_wlan_state());
-        }
-        for pid in &stopped {
-            let rc = unsafe { libc::kill(*pid, libc::SIGCONT) };
-            eprintln!("kindle-launcher: wifi-probe phase=B SIGCONT pid={pid} rc={rc}");
-        }
-        std::thread::sleep(Duration::from_millis(700));
-        probe_sample(started, "after_thaw");
-        probe_save_logs("after-B");
-    }
-    if was_on {
-        let ok = set_enabled(true);
-        eprintln!("kindle-launcher: wifi-probe restore enable=1 via -i returned={ok}");
-        for (i, wait_ms) in [200u64, 500, 1000, 1500, 2500, 4000].into_iter().enumerate() {
-            std::thread::sleep(Duration::from_millis(wait_ms));
-            probe_sample(started, &format!("after_restore_{}", i + 1));
-        }
-    }
-    eprintln!("kindle-launcher: wifi-probe done");
+    ok
 }
 
 pub fn request_scan() -> bool {

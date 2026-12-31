@@ -23,7 +23,6 @@ const NIGHT_FILE: &str = "/mnt/us/kindle-rust/config/ui-night.txt";
 const VIEW_FILE: &str = "/mnt/us/kindle-rust/config/ui-view.txt";
 const ROTATION_LOCK_FILE: &str = "/mnt/us/kindle-rust/config/rotation-lock.txt";
 const RECENT_READ_FILE: &str = "/mnt/us/kindle-rust/data/recent-read.tsv";
-const WIFI_PROBE_ONCE: &str = "/mnt/us/kindle-rust/config/wifi-probe-once";
 const REQUEST_FILE: &str = "/mnt/us/kindle-rust/data/launch-request.txt";
 const PID_FILE: &str = "/mnt/us/kindle-rust/kindle-send.pid";
 const STATUS_FILE: &str = "/mnt/us/kindle-rust/status.txt";
@@ -487,7 +486,12 @@ fn publish_wifi(
     app.set_wifi_ssid(status.ssid.clone().into());
     app.set_wifi_detail(status.detail().into());
     app.set_wifi_scan_meta(
-        format!("扫描于 {} · 共 {} 个网络", clock::current_hhmm(), total).into(),
+        if status.enabled {
+            format!("扫描于 {} · 共 {} 个网络", clock::current_hhmm(), total)
+        } else {
+            "WiFi 已关闭".to_string()
+        }
+        .into(),
     );
     // In 1448x1072 landscape the network list has room for five 104px rows
     // above the bottom hint; the sixth row would collide with the hint text.
@@ -534,6 +538,9 @@ fn apply_wifi_snapshot(
     publish_wifi(app, &snapshot.status, &snapshot.networks, snapshot.total);
     let notice = app.get_wifi_notice().to_string();
     if snapshot.status.connected() && notice.starts_with("正在连接") {
+        app.set_wifi_notice("".into());
+    }
+    if snapshot.status.enabled && notice.starts_with("正在开启") {
         app.set_wifi_notice("".into());
     }
     if snapshot.status.scan_state.eq_ignore_ascii_case("idle") && notice.starts_with("正在扫描") {
@@ -679,10 +686,6 @@ fn mem_free_kb() -> u64 {
 
 fn main() {
     let startup_args: Vec<String> = std::env::args().collect();
-    if startup_args.get(1).map(String::as_str) == Some("--thaw-wifid-watchdog") {
-        wifi::run_thaw_watchdog(&startup_args[2..]);
-        return;
-    }
     if startup_args.iter().any(|arg| arg == "--orientation-watcher") {
         oasis_compat::run_orientation_watcher(15 * 60);
         return;
@@ -811,15 +814,6 @@ fn main() {
     // All async WiFi snapshots (periodic poller + explicit action refreshes)
     // converge on this channel; only the UI timer drains and applies them.
     let (wifi_result_tx, wifi_result_rx) = mpsc::channel::<wifi::WifiSnapshot>();
-    // A local, one-shot field probe: explicit marker on the user partition,
-    // removed before running. It temporarily disables wifid with no polling or
-    // scan traffic, records the raw readback, then restores the prior state.
-    if fs::remove_file(WIFI_PROBE_ONCE).is_ok() {
-        eprintln!("kindle-launcher: wifi-probe marker consumed; starting isolated run");
-        let _ = std::thread::Builder::new()
-            .name("wifi-probe".to_string())
-            .spawn(wifi::run_disable_probe);
-    }
     publish_wifi(&app, &initial_wifi, &[], 0);
     publish_page_keys(&app, oasis_compat::page_key_config_snapshot());
     apply_page(&app, &catalog, &covers, 1);
@@ -929,9 +923,6 @@ fn main() {
             last.set(Instant::now());
             if let Some(app) = weak.upgrade() {
                 let next = !app.get_wifi_enabled();
-                // Bump the generation and resume wifid first. This also cancels
-                // a freeze worker that has not stopped the daemon yet.
-                let generation = wifi::invalidate_and_thaw();
                 let ok = wifi::set_enabled(next);
                 app.set_wifi_password_open(false);
                 if ok {
@@ -948,21 +939,10 @@ fn main() {
                         app.set_wifi_notice("正在开启 WiFi…".into());
                     } else {
                         off_guard.set(Some(Instant::now() + Duration::from_secs(6)));
-                        app.set_wifi_connected(false);
-                        app.set_wifi_busy(false);
-                        app.set_wifi_bar_text("WiFi 关".into());
-                        app.set_wifi_state_label("已关闭".into());
-                        app.set_wifi_ssid("".into());
-                        app.set_wifi_detail("正在确认关闭…".into());
-                        app.set_wifi_notice("正在关闭 WiFi…".into());
                         state.borrow_mut().clear();
-                        app.set_wifi_networks(slint::ModelRc::new(slint::VecModel::from(Vec::<WifiNetInfo>::new())));
-                        // wifid confirms enable=0 asynchronously. Once confirmed,
-                        // pause its process so the stock reconnect/spectator
-                        // wake path cannot flip the radio back on behind the UI.
-                        let _ = std::thread::Builder::new()
-                            .name("wifi-off-confirm".to_string())
-                            .spawn(move || wifi::wait_off_then_freeze(generation));
+                        let status = wifi::WifiStatus { enabled: false, ..Default::default() };
+                        publish_wifi(&app, &status, &[], 0);
+                        app.set_wifi_notice("".into());
                     }
                 } else {
                     app.set_wifi_notice("切换 WiFi 开关失败".into());
@@ -1692,8 +1672,8 @@ fn main() {
                         last_wifi_snapshot = Some(snapshot);
                     }
                 }
-                // While the user-requested off state is held, wifid is paused:
-                // issuing status reads would block on a frozen LIPC server.
+                // While the UI shows off (or the short disable verification
+                // window is active), do not poll wifid.
                 if on_wifi_page
                     && app.get_wifi_enabled()
                     && !disable_window
@@ -1804,9 +1784,6 @@ fn main() {
         mem_free_kb()
     );
     let run_result = app.run();
-    // Never hand control back to stock/USB while wifid may still be paused.
-    // The detached watchdog repeats SIGCONT if this process dies abruptly.
-    wifi::invalidate_and_thaw();
     if let Err(e) = run_result {
         eprintln!("kindle-launcher: event loop error: {e}");
         std::process::exit(1);
