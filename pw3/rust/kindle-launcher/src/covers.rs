@@ -3,6 +3,7 @@
 //! Three responsibilities, kept out of the UI monolith:
 //! 1. decoders: EPUB/ZIP cover lookup and lightweight PalmDB/MOBI/AZW/AZW3 record reads;
 //! 2. bounded disk cache: 420x340 RGBA thumbnails in KRC1 files, keyed by path+size+mtime;
+//!    books proven to have no usable cover get a versioned KRN1 marker under the same key;
 //! 3. bounded RAM cache: LRU of decoded Slint images with demand-driven wake polling.
 //!
 //! Only the cover worker thread reads archives or disk. The UI thread merely
@@ -304,12 +305,15 @@ fn decode_palmdb_cover(path: &str) -> Option<DecodedCover> {
     let mut offsets: Vec<u64> = Vec::with_capacity(record_count + 1);
     for i in 0..record_count {
         let off = read_be_u32(&table, i * 8)? as u64;
-        if off < 78 || off >= file_len {
+        // Some converter-generated books contain zero-length records (two
+        // consecutive offsets point at the same byte). They carry no data but
+        // are otherwise legal, so only a backwards offset invalidates the table.
+        if off < 78 || off > file_len {
             return None;
         }
         offsets.push(off);
     }
-    if offsets.windows(2).any(|w| w[1] <= w[0]) {
+    if offsets.windows(2).any(|w| w[1] < w[0]) {
         return None;
     }
     offsets.push(file_len);
@@ -425,8 +429,12 @@ pub fn decode_cover_rgba(path: &str) -> Option<DecodedCover> {
 }
 
 /// Worker-thread policy: RAM lookup is done by the UI; here disk cache comes
-/// first, then format decoding, and only a successful decode is persisted.
+/// first, then format decoding. Successful covers are persisted as KRC1 and
+/// books with no usable cover get a KRN1 negative marker.
 pub fn load_cover(path: &str) -> (Option<DecodedCover>, &'static str) {
+    if read_disk_negative(path) {
+        return (None, "disk-negative");
+    }
     if let Some(cover) = read_disk_cover(path) {
         return (Some(cover), "disk");
     }
@@ -435,7 +443,10 @@ pub fn load_cover(path: &str) -> (Option<DecodedCover>, &'static str) {
             write_disk_cover(path, &cover);
             (Some(cover), "decode")
         }
-        None => (None, "none"),
+        None => {
+            write_disk_negative(path);
+            (None, "none")
+        }
     }
 }
 
@@ -493,6 +504,29 @@ pub fn write_disk_cover(path: &str, cover: &DecodedCover) {
     bytes.extend_from_slice(&cover.height.to_le_bytes());
     bytes.extend_from_slice(&cover.rgba);
     if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &target);
+    }
+}
+
+/// Negative-cache marker version. Bump it whenever the cover decoders change,
+/// so books previously proven cover-less are retried by the new decoder.
+const NEGATIVE_MAGIC: &[u8] = b"KRN1";
+
+fn read_disk_negative(path: &str) -> bool {
+    let target = cover_cache_file(path);
+    // Avoid reading a whole KRC1 thumbnail just to find out it is not a marker.
+    match fs::metadata(&target) {
+        Ok(meta) if meta.len() == NEGATIVE_MAGIC.len() as u64 => {}
+        _ => return false,
+    }
+    fs::read(&target).map(|bytes| bytes == NEGATIVE_MAGIC).unwrap_or(false)
+}
+
+fn write_disk_negative(path: &str) {
+    let _ = fs::create_dir_all(COVER_CACHE_DIR);
+    let target = cover_cache_file(path);
+    let tmp = format!("{target}.tmp.{}", std::process::id());
+    if fs::write(&tmp, NEGATIVE_MAGIC).is_ok() {
         let _ = fs::rename(&tmp, &target);
     }
 }
