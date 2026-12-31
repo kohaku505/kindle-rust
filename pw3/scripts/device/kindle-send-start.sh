@@ -51,7 +51,7 @@ fi
   printf 'token=%s\n' "$TOKEN"
   printf 'upload_dir=/mnt/us/documents/inbox\n'
   printf 'idle_secs=300 max_mb=32\n'
-  printf 'stop=kindle-rust-send-stop\n'
+  printf 'stop=kindle-send-stop\n'
 } > "$APP/status.txt"
 {
   echo "=== start-diag ==="
