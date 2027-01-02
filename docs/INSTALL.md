@@ -1,4 +1,6 @@
-# 设备端安装与回滚
+# 设备端安装与回滚（Oasis）
+
+> 本文适用于 **Kindle Oasis 1（Wi‑Fi）**。PW3 的部署见 [pw3/README.md](../pw3/README.md)。
 
 ## 前置条件
 
@@ -10,24 +12,26 @@
 
 ## 部署文件
 
-从构建产物准备：
+### 二进制
 
-```text
-target/launcher/armv7-unknown-linux-musleabihf/release/kindle-launcher
-  -> /mnt/us/kindle-oasis/bin/oasis-launcher
-target/reader/armv7-unknown-linux-musleabihf/release/kindle-reader
-  -> /mnt/us/kindle-oasis/bin/oasis-reader
-```
+从构建产物（见 [BUILD.md](BUILD.md)）准备：
+
+| 构建产物 | 设备上的位置 |
+| --- | --- |
+| `target/launcher/armv7-unknown-linux-musleabihf/release/kindle-launcher` | `/mnt/us/kindle-oasis/bin/oasis-launcher` |
+| `target/reader/armv7-unknown-linux-musleabihf/release/kindle-reader` | `/mnt/us/kindle-oasis/bin/oasis-reader` |
+
+### 脚本
 
 从 `scripts/device` 复制：
 
-```text
-oasis-session.sh       -> /mnt/us/kindle-oasis/bin/oasis-session
-autostart-runner.sh    -> /mnt/us/kindle-oasis/bin/autostart-runner.sh
-autostart-enable.sh    -> /mnt/us/kindle-oasis/bin/autostart-enable.sh
-autostart-disable.sh   -> /mnt/us/kindle-oasis/bin/autostart-disable.sh
-oasis-emergency.sh     -> /mnt/us/emergency.sh
-```
+| 源文件 | 设备上的位置 |
+| --- | --- |
+| `oasis-session.sh` | `/mnt/us/kindle-oasis/bin/oasis-session` |
+| `autostart-runner.sh` | `/mnt/us/kindle-oasis/bin/autostart-runner.sh` |
+| `autostart-enable.sh` | `/mnt/us/kindle-oasis/bin/autostart-enable.sh` |
+| `autostart-disable.sh` | `/mnt/us/kindle-oasis/bin/autostart-disable.sh` |
+| `oasis-emergency.sh` | `/mnt/us/emergency.sh` |
 
 并给这些脚本和两个二进制度可执行权限（例如 `chmod 755`）。脚本会自行创建 `/mnt/us/kindle-oasis` 下的 `config`、`data`、`reports` 等目录。
 
@@ -40,7 +44,11 @@ mkdir -p /mnt/us/kindle-oasis/config
 printf 'enabled\n' > /mnt/us/kindle-oasis/config/autostart.enabled
 ```
 
-或在设备 shell 中运行 `autostart-enable.sh`。随后安全弹出 USB 并重启。启动后 KMC 应执行 `/mnt/us/emergency.sh`，由 `autostart-runner.sh` 启动 `oasis-session`，再进入 Rust 书架。
+或在设备 shell 中运行 `autostart-enable.sh`。随后安全弹出 USB 并重启。启动链如下：
+
+```text
+KMC framework_ready → /mnt/us/emergency.sh → autostart-runner.sh → oasis-session → Rust 书架
+```
 
 日志位于 `/mnt/us/kindle-oasis/reports/oasis-session.log` 与 `autostart.log`。
 
@@ -53,3 +61,10 @@ printf 'enabled\n' > /mnt/us/kindle-oasis/config/autostart.enabled
 ## 回滚
 
 USB 连接设备后，把之前备份的 `oasis-launcher` / `oasis-reader` 复制回 `/mnt/us/kindle-oasis/bin/`，删除 `/mnt/us/emergency.sh` 和 `/mnt/us/kindle-oasis/config/autostart.enabled`，再重启即可回到原厂界面。
+
+## 相关文档
+
+- [构建说明](BUILD.md)：编译出本章所需的两个二进制。
+- [架构说明](ARCHITECTURE.md)：启动链、会话管理与日志。
+- [pw3/README.md](../pw3/README.md)：PW3 目标的构建与部署。
+- [根 README](../README.md)：项目概览与支持机型。

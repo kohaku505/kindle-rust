@@ -1,6 +1,6 @@
-# Kindle Paperwhite 3 (PW3) 目标
+# Kindle Paperwhite 3（PW3）目标
 
-这是同一仓库中的 PW3 变体，使用独立的 launcher、reader、发送服务和 Slint framebuffer 后端。它保留 PW3 自己的电源/休眠/触摸实现，不复制 Oasis 的硬件 profile 或二进制。
+这是同一仓库中的 PW3 变体，与 Oasis 目标共享根目录的字体、musl stubs 与构建约定；它使用独立的 launcher、reader、发送服务和 Slint framebuffer 后端，保留 PW3 自己的电源/休眠/触摸实现，不复制 Oasis 的硬件 profile 或二进制。
 
 ## 功能
 
@@ -17,21 +17,24 @@
 .\tools\build-pw3.ps1 -Offline
 ```
 
-路径包含中文或空格导致 MinGW 链接器出错时，把构建缓存放到 ASCII 路径：
+可用参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `-Offline` | 使用 Cargo 离线缓存 |
+| `-TargetRoot <路径>` | 指定构建缓存根目录。路径包含中文或空格导致 MinGW 链接器出错时，放到 ASCII 路径，如 `D:\kindle-rust-build` |
+| `-Crate launcher` / `-Crate reader` / `-Crate send` | 只构建单个目标 |
+
+示例：
 
 ```powershell
 .\tools\build-pw3.ps1 -Offline -TargetRoot D:\kindle-rust-build
-```
-
-只构建一个目标：
-
-```powershell
 .\tools\build-pw3.ps1 -Crate launcher
 .\tools\build-pw3.ps1 -Crate reader
 .\tools\build-pw3.ps1 -Crate send
 ```
 
-产物位于 `target/pw3-launcher/armv7-unknown-linux-musleabihf/release/kindle-launcher`、`target/pw3-reader/.../kindle-reader`、`target/pw3-send/.../kindle-send`。脚本和 pw3 源目录都使用仓库根目录的 `rust/musl-stubs`。
+构建产物位于 `target/pw3-launcher/armv7-unknown-linux-musleabihf/release/kindle-launcher`、`target/pw3-reader/.../kindle-reader`、`target/pw3-send/.../kindle-send`。脚本和 pw3 源目录都使用仓库根目录的 `rust/musl-stubs`。
 
 手动构建需要 Rust 稳定版、`armv7-unknown-linux-musleabihf` 目标和 `rust-lld`，并按 `tools/build-pw3.ps1` 设置 `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER`、`RUST_FONTCONFIG_DLOPEN=1` 和 `RUSTFLAGS=-L native=<repo>/rust/musl-stubs`。
 
@@ -57,3 +60,10 @@ config/reader-font.txt      （内容 hei，默认思源黑体）
 - 公共 PW3 版本：Noto Sans SC Bold（SIL OFL 1.1，见 `assets/fonts/OFL.txt`）。
 - PW3 的 `slint-backend-kindle-patched` 保留上游 MIT / Apache-2.0 许可文件。
 - 项目整体许可为 GPL-3.0-only，详见根目录 `LICENSE` 与 `THIRD-PARTY.md`。
+
+## 相关文档
+
+- [根 README](../README.md)：项目概览与支持机型。
+- [docs/BUILD.md](../docs/BUILD.md)：Oasis 目标的构建（流程可对照参考）。
+- [docs/INSTALL.md](../docs/INSTALL.md)：Oasis 目标的安装与回滚。
+- [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)：Oasis 目标的模块划分。
